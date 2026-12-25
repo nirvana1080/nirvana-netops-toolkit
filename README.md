@@ -14,6 +14,7 @@ working" or "the application is down", you need facts in seconds, not guesses.
 - **DNS check** — resolve a hostname and list its addresses
 - **Port check** — test whether a TCP port is reachable, with timeout control
 - **HTTP check** — fetch status code and response time for a URL
+- **Ping sweep** — find alive hosts in a subnet (up to /24)
 - **Subnet calculator** — network address, broadcast, usable host range and
   count for any IPv4 CIDR
 - **JSON output** — every command can emit JSON for tickets, scripts, and
@@ -28,6 +29,7 @@ python3 src/netops.py dns example.com
 python3 src/netops.py port example.com 443
 python3 src/netops.py http https://example.com
 python3 src/netops.py subnet 192.168.1.10/24
+python3 src/netops.py sweep 192.168.1.0/24
 ```
 
 Add `--json` to any command for machine-readable output:
@@ -40,6 +42,7 @@ python3 src/netops.py port vpn.company.com 443 --json
 
 ```text
 $ python3 src/netops.py subnet 192.168.1.10/24
+python3 src/netops.py sweep 192.168.1.0/24
 Network:        192.168.1.0/24
 Netmask:        255.255.255.0
 Broadcast:      192.168.1.255
@@ -56,7 +59,7 @@ whose output can be pasted straight into a ticket as evidence.
 
 ## Roadmap
 
-- [ ] Ping sweep for a subnet range
+- [x] Ping sweep for a subnet range
 - [ ] Windows diagnostics collector (ipconfig, route table, DNS cache)
 - [ ] Ticket-ready Markdown report generator
 - [ ] VPN/Zscaler connectivity checklist mode
