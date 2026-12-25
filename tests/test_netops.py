@@ -21,6 +21,17 @@ class TestSubnet(unittest.TestCase):
         self.assertEqual(info["last_usable"], "10.0.0.2")
 
 
+class TestSweep(unittest.TestCase):
+    def test_rejects_large_range(self):
+        with self.assertRaises(ValueError):
+            netops.sweep("10.0.0.0/16")
+
+    def test_localhost_range(self):
+        result = netops.sweep("127.0.0.0/30", timeout=1.0)
+        self.assertEqual(result["scanned"], 2)
+        self.assertIn("127.0.0.1", result["alive"])
+
+
 class TestDns(unittest.TestCase):
     def test_localhost_resolves(self):
         result = netops.dns_check("localhost")
