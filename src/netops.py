@@ -2,13 +2,15 @@
 """Nirvana NetOps Toolkit — first-response network checks for support engineers.
 
 Dependency-free (Python 3.9+ standard library only).
-Commands: dns, port, http, subnet. Add --json for machine-readable output.
+Commands: dns, port, http, subnet, sweep. Add --json for machine-readable output.
 """
 
 import argparse
 import ipaddress
 import json
+import platform
 import socket
+import subprocess
 import sys
 import time
 import urllib.error
@@ -54,6 +56,47 @@ def http_check(url, timeout=10.0):
                 "error": str(exc)}
 
 
+def _ping_once(host, timeout=1.0):
+    system = platform.system().lower()
+    if system == "windows":
+        cmd = ["ping", "-n", "1", "-w", str(int(timeout * 1000)), host]
+    else:
+        cmd = ["ping", "-c", "1", "-W", str(max(1, int(timeout))), host]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=timeout + 2)
+        if proc.returncode == 0:
+            return True
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    # Fallback: TCP probe. A refused connection still proves the host is up
+    # (it answered with RST); only silence means down/filtered.
+    for port in (443, 80, 22):
+        sock = socket.socket()
+        sock.settimeout(timeout)
+        try:
+            err = sock.connect_ex((host, port))
+            if err in (0, 111, 61, 10061):  # open or refused = host alive
+                return True
+        except OSError:
+            pass
+        finally:
+            sock.close()
+    return False
+
+
+def sweep(cidr, timeout=1.0, max_hosts=254):
+    net = ipaddress.ip_network(cidr, strict=False)
+    hosts = list(net.hosts())
+    if len(hosts) > max_hosts:
+        raise ValueError(
+            f"Range too large: {len(hosts)} hosts (max {max_hosts}). "
+            "Use a /24 or smaller.")
+    alive = [str(h) for h in hosts if _ping_once(str(h), timeout)]
+    return {"network": str(net), "scanned": len(hosts),
+            "alive_count": len(alive), "alive": alive}
+
+
 def subnet_info(cidr):
     net = ipaddress.ip_network(cidr, strict=False)
     hosts = list(net.hosts())
@@ -85,6 +128,11 @@ def render(command, result):
         print(f"{result['url']} -> HTTP {result['status']} ({result['ms']} ms)")
         if result.get("error"):
             print(f"  {result['error']}")
+    elif command == "sweep":
+        print(f"Scanned {result['scanned']} hosts in {result['network']}: "
+              f"{result['alive_count']} alive")
+        for addr in result["alive"]:
+            print(f"  {addr}")
     elif command == "subnet":
         print(f"Network:        {result['network']}")
         print(f"Netmask:        {result['netmask']}")
@@ -111,6 +159,10 @@ def main(argv=None):
     p.add_argument("url")
     p.add_argument("--timeout", type=float, default=10.0)
 
+    p = sub.add_parser("sweep", parents=[common], help="Ping sweep a subnet")
+    p.add_argument("cidr", help="e.g. 192.168.1.0/24 (max /24)")
+    p.add_argument("--timeout", type=float, default=1.0)
+
     p = sub.add_parser("subnet", parents=[common], help="IPv4 subnet calculator")
     p.add_argument("cidr", help="e.g. 192.168.1.10/24")
 
@@ -123,6 +175,8 @@ def main(argv=None):
             result = port_check(args.host, args.port, args.timeout)
         elif args.command == "http":
             result = http_check(args.url, args.timeout)
+        elif args.command == "sweep":
+            result = sweep(args.cidr, args.timeout)
         else:
             result = subnet_info(args.cidr)
     except ValueError as exc:
