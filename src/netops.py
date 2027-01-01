@@ -2,10 +2,12 @@
 """Nirvana NetOps Toolkit — first-response network checks for support engineers.
 
 Dependency-free (Python 3.9+ standard library only).
-Commands: dns, port, http, subnet, sweep. Add --json for machine-readable output.
+Commands: dns, port, http, subnet, sweep, report.
+Add --json for machine-readable output.
 """
 
 import argparse
+import datetime
 import ipaddress
 import json
 import platform
@@ -111,6 +113,109 @@ def subnet_info(cidr):
     }
 
 
+def _md_escape(value):
+    """Escape a value for safe use inside a Markdown table cell."""
+    return str(value).replace("\\", "\\\\").replace("|", "\\|").replace(
+        "\r\n", " ").replace("\n", " ").replace("\r", " ")
+
+
+def _check_status(name, result):
+    """Return PASS / FAIL / INFO for one check result."""
+    if name == "dns":
+        return "PASS" if result.get("ok") else "FAIL"
+    if name == "port":
+        return "PASS" if result.get("open") else "FAIL"
+    if name == "http":
+        return "PASS" if result.get("ok") else "FAIL"
+    if name == "sweep":
+        return "PASS" if result.get("alive_count") else "FAIL"
+    return "INFO"  # subnet and anything else is informational
+
+
+def _check_detail(name, result):
+    if name == "dns":
+        if result.get("ok"):
+            return ", ".join(result.get("addresses", []))
+        return result.get("error") or "did not resolve"
+    if name == "port":
+        state = "OPEN" if result.get("open") else "CLOSED/unreachable"
+        detail = f"{result.get('host')}:{result.get('port')} {state} ({result.get('ms')} ms)"
+        return detail + (f" — {result['error']}" if result.get("error") else "")
+    if name == "http":
+        detail = f"{result.get('url')} -> HTTP {result.get('status')} ({result.get('ms')} ms)"
+        return detail + (f" — {result['error']}" if result.get("error") else "")
+    if name == "sweep":
+        alive = ", ".join(result.get("alive", [])) or "none"
+        return (f"{result.get('alive_count')} of {result.get('scanned')} hosts "
+                f"alive in {result.get('network')}: {alive}")
+    if name == "subnet":
+        return (f"{result.get('network')}, netmask {result.get('netmask')}, "
+                f"broadcast {result.get('broadcast')}, usable "
+                f"{result.get('first_usable')} - {result.get('last_usable')} "
+                f"({result.get('usable_hosts')} hosts)")
+    return json.dumps(result, sort_keys=True)
+
+
+_CHECK_TITLES = {
+    "dns": "DNS check",
+    "port": "TCP port check",
+    "http": "HTTP check",
+    "sweep": "Ping sweep",
+    "subnet": "Subnet calculation",
+}
+
+
+def build_report(checks, title="Network diagnostics report", ticket=None,
+                 generated_at=None):
+    """Build a ticket-ready Markdown report from (name, result) check pairs.
+
+    `checks` is an iterable of (name, result-dict) pairs as returned by
+    dns_check / port_check / http_check / sweep / subnet_info.
+    """
+    checks = list(checks)
+    if generated_at is None:
+        generated_at = datetime.datetime.now(
+            datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    statuses = [_check_status(name, result) for name, result in checks]
+    passed = statuses.count("PASS")
+    failed = statuses.count("FAIL")
+    info = statuses.count("INFO")
+
+    lines = [f"# {_md_escape(title)}", ""]
+    if ticket:
+        lines.append(f"**Ticket:** {_md_escape(ticket)}  ")
+    lines += [f"**Generated:** {generated_at}  ",
+              f"**Summary:** {passed} passed, {failed} failed, {info} info",
+              "",
+              "| Check | Status | Detail |",
+              "| --- | --- | --- |"]
+    for (name, result), status in zip(checks, statuses):
+        lines.append(
+            f"| {_md_escape(_CHECK_TITLES.get(name, name))} | {status} | "
+            f"{_md_escape(_check_detail(name, result))} |")
+    lines += ["", "## Raw results", "", "```json",
+              json.dumps({name: result for name, result in checks}, indent=2),
+              "```", ""]
+    return "\n".join(lines)
+
+
+def collect_report(host=None, port=None, url=None, subnet=None, sweep_cidr=None,
+                   timeout=3.0):
+    """Run the requested checks and return [(name, result), ...]."""
+    checks = []
+    if host:
+        checks.append(("dns", dns_check(host)))
+        if port is not None:
+            checks.append(("port", port_check(host, port, timeout)))
+    if url:
+        checks.append(("http", http_check(url)))
+    if subnet:
+        checks.append(("subnet", subnet_info(subnet)))
+    if sweep_cidr:
+        checks.append(("sweep", sweep(sweep_cidr)))
+    return checks
+
+
 def render(command, result):
     if command == "dns":
         if result["ok"]:
@@ -166,7 +271,48 @@ def main(argv=None):
     p = sub.add_parser("subnet", parents=[common], help="IPv4 subnet calculator")
     p.add_argument("cidr", help="e.g. 192.168.1.10/24")
 
+    p = sub.add_parser("report", parents=[common],
+                       help="Ticket-ready Markdown report from several checks")
+    p.add_argument("--host", help="Hostname for the DNS (and port) check")
+    p.add_argument("--port", type=int, help="TCP port to check on --host")
+    p.add_argument("--url", help="URL for the HTTP check")
+    p.add_argument("--subnet", help="CIDR for the subnet calculation")
+    p.add_argument("--sweep", dest="sweep_cidr",
+                   help="CIDR to ping-sweep (max /24)")
+    p.add_argument("--ticket", help="Ticket ID to include, e.g. INC0012345")
+    p.add_argument("--title", default="Network diagnostics report")
+    p.add_argument("--timeout", type=float, default=3.0)
+    p.add_argument("--output", help="Write the report to this file "
+                                    "instead of stdout")
+
     args = parser.parse_args(argv)
+
+    if args.command == "report":
+        if args.port is not None and not args.host:
+            parser.error("report --port needs --host")
+        if not any((args.host, args.url, args.subnet, args.sweep_cidr)):
+            parser.error("report needs at least one of "
+                         "--host, --url, --subnet, --sweep")
+        try:
+            checks = collect_report(host=args.host, port=args.port,
+                                    url=args.url, subnet=args.subnet,
+                                    sweep_cidr=args.sweep_cidr,
+                                    timeout=args.timeout)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps({name: result for name, result in checks},
+                             indent=2))
+            return 0
+        report = build_report(checks, title=args.title, ticket=args.ticket)
+        if args.output:
+            with open(args.output, "w", encoding="utf-8") as fh:
+                fh.write(report)
+            print(f"Report written to {args.output}")
+        else:
+            print(report, end="")
+        return 0
 
     try:
         if args.command == "dns":
